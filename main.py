@@ -21,6 +21,8 @@ from src import (
     _captcha,
     DiscordSocket,
     FpScrapper,
+    UsernameChecker,
+    count_possible_usernames,
 )
 import json
 import threading
@@ -122,6 +124,9 @@ def channelsTokenCanWrite(guild: dict, channels: list, member: dict) -> list:
     return writable
 
 
+warnMassMention = 0
+
+
 async def smartRaidWorker(
     token: str,
     channels: list,
@@ -130,27 +135,82 @@ async def smartRaidWorker(
     massMentionSize,
     forceProxy: bool = False,
 ):
+    global warnMassMention
     """Spam one token across every channel it can write in, cycling channels and
     picking a random content each send, until ENTER is pressed (stopEvent)."""
     m = await buildMultiTool(token, forceProxy)
     if m is None:
         return None
+    socket = DiscordSocket(m.token)
+    await asyncio.to_thread(socket.open_session)
     try:
         with open("scraped/massmention.txt") as fs:
             scrappedMembers = fs.readlines()
     except FileNotFoundError:
         scrappedMembers = []
-    while not stopEvent.is_set():
-        for channelId in channels:
-            if stopEvent.is_set():
+    try:
+        while not stopEvent.is_set():
+            if not channels:
+                console.f_print(f"{m.token} has no writable channels left, stopping")
                 break
-            await m.sendMessageInChannel(
-                random.choice(contents),
-                channelId,
-                massMention,
-                massMentionSize,
-                scrappedMembers,
-            )
+            # iterate a snapshot so we can safely drop channels from the real list
+            for channelId in list(channels):
+                if stopEvent.is_set():
+                    break
+                resp = await m.sendMessageInChannel(
+                    random.choice(contents),
+                    channelId,
+                    massMention,
+                    massMentionSize,
+                    scrappedMembers,
+                )
+                # False = 0-member massMention skip; a 200 means it went through
+                if resp is False or resp.status_code == 200:
+                    continue
+                data = resp.json()
+                if (
+                    isinstance(data, dict)
+                    and data.get("code") == 50013
+                    and data.get("message") == "Missing Permissions"
+                ):
+                    # token has lost perms to this channel — drop it so we don't
+                    # keep hitting it on every loop
+                    if channelId in channels:
+                        channels.remove(channelId)
+                    console.w_print(
+                        f"{m.token} lost write perms in {channelId}, removed from its list"
+                    )
+                if (
+                    isinstance(data, dict)
+                    and data.get("code") == 20028
+                    and data.get("message")
+                    == "The write action you are performing on the channel has hit the write rate limit."
+                ):
+                    console.w_print(
+                        f"{m.token} has been ratelimited on channel {channelId}, retrying in {data.get('retry_after') + 0.1}s"
+                    )
+                    await asyncio.sleep(data.get("retry_after") + 0.1)
+                if (
+                    isinstance(data, dict)
+                    and data.get("code") == 50001
+                    and data.get("message") == "Missing Access"
+                ):
+                    ## timeout / mute
+                    await asyncio.sleep(120)
+                    console.w_print(
+                        f"{m.token} has been put on timeout, sleeping for 2 minutes on this particular token..."
+                    )
+                if (
+                    isinstance(data, dict)
+                    and data.get("message")
+                    == "This can’t be posted because it exceeds the mention limit set by this server. This may also be viewed by server owners."
+                    and data.get("code") == 200000
+                ):
+                    console.f_print(
+                        f"{m.token} got mention limit error, mass mention is too high, decreasing..."
+                    )
+    finally:
+        await asyncio.to_thread(socket.close_session)
 
 
 async def _reconToken(
@@ -181,7 +241,58 @@ async def _reconToken(
         console.s_print(
             f"{token} -> {len(channelsToFuck)} writable channel(s) in {guild['name']}"
         )
-        return {"token": token, "channels": channelsToFuck}
+        return {
+            "token": token,
+            "channels": channelsToFuck,
+            "guildName": guild["name"],
+        }
+
+
+def loadConfig() -> dict:
+    """Read config.json fresh from disk."""
+    with open("config.json") as f:
+        return json.load(f)
+
+
+def saveConfig(config: dict):
+    """Write config.json back to disk (4-space indent to match the existing file)."""
+    with open("config.json", "w") as f:
+        json.dump(config, f, indent=4)
+
+
+def saveRaidSettings(guildId: str, guildName: str, settings: dict):
+    """Persist one raid-settings entry into config["raid"]["settings"], keyed by
+    guildId (an existing entry for the same guild is replaced, not duplicated)."""
+    config = loadConfig()
+    raid = config.setdefault(
+        "raid",
+        {"save_raid_settings": False, "use_saved_settings": False, "settings": []},
+    )
+    raid.setdefault("settings", [])
+    # drop any previous entry for this guild, then append the new one
+    raid["settings"] = [s for s in raid["settings"] if s.get("guildId") != guildId]
+    raid["settings"].append({"guildId": guildId, "guild_name": guildName, **settings})
+    saveConfig(config)
+    console.s_print(f"Saved raid settings for {guildName} ({guildId})")
+
+
+def pickSavedRaidSettings(savedSettings: list):
+    """Show every saved raid setting with its 0-based index and guild name, then let
+    the user pick one by index. Returns the chosen settings dict, or None on an invalid
+    pick (so we fall back to asking the questions fresh)."""
+    console.s_print("Saved raid settings:")
+    for i, s in enumerate(savedSettings):
+        name = s.get("guild_name", "Unknown")
+        print(
+            f"{Style.BRIGHT}{Fore.BLUE}{i}: {name} {Fore.CYAN}({s.get('guildId')}){Style.RESET_ALL}"
+        )
+    choice = input(
+        f"[>] {Fore.GREEN}{Style.BRIGHT}Enter the index of the settings you want to use: {Style.RESET_ALL}"
+    ).strip()
+    if choice.isdigit() and 0 <= int(choice) < len(savedSettings):
+        return savedSettings[int(choice)]
+    console.w_print("No valid setting picked, asking fresh.")
+    return None
 
 
 async def smartRaid(tokens: list):
@@ -189,6 +300,16 @@ async def smartRaid(tokens: list):
     channels each one can write in (its own permission set), then raid every writable
     channel — voice text chats included — with one or many message contents."""
     console.s_print("Smart Raid...")
+    raidCfg = loadConfig().get("raid", {})
+    savedSettings = raidCfg.get("settings", [])
+
+    # If "use_saved_settings" is on and we actually have some saved, ask which saved
+    # setup to replay (content / massmention etc). We STILL ask for the guildId below
+    # so a saved setup can be reused on a brand-new server.
+    chosen = None
+    if raidCfg.get("use_saved_settings") and savedSettings:
+        chosen = pickSavedRaidSettings(savedSettings)
+
     guildId = input(
         f"[>] {Fore.GREEN}{Style.BRIGHT}Enter the guild Id: {Style.RESET_ALL}"
     ).strip()
@@ -209,73 +330,115 @@ async def smartRaid(tokens: list):
         input("Press enter to return to menu")
         return
 
-    console.s_print(f"{len(raiders)} token(s) ready to raid {guildId}")
+    guildName = raiders[0].get("guildName", guildId)
+    console.s_print(f"{len(raiders)} token(s) ready to raid {guildName} ({guildId})")
 
-    # --- message content: single or many (comma separated) -------------------
-    multiple = (
-        input(
-            f"[>] {Fore.GREEN}{Style.BRIGHT}Do you want to use multiple message contents? (y/n) {Style.RESET_ALL}"
-        ).lower()
-        == "y"
-    )
-    if multiple:
-        raw = input(
-            f"[>] {Fore.GREEN}{Style.BRIGHT}Enter your contents separated by commas (i.e multitool is great, httpz is love, i hate you, etc...): {Style.RESET_ALL}"
-        )
-        contents = [c.strip() for c in raw.split(",") if c.strip()]
-    else:
-        contents = [
-            input(
-                f"[>] {Fore.GREEN}{Style.BRIGHT}Enter your message content: {Style.RESET_ALL}"
+    if chosen is not None:
+        # --- replay the saved settings, no questions asked -------------------
+        contents = chosen.get("contents", [])
+        massMention = chosen.get("massMention", False)
+        massMentionSize = chosen.get("massMentionSize")
+        scrapeMembers = chosen.get("scrapeMembers", False)
+        if not contents:
+            console.f_print("Saved settings had no content, aborting.")
+            input("Press enter to return to menu")
+            return
+        # the saved scrape lives in scraped/massmention.txt and belongs to the guild it
+        # was scraped from. Raiding a different guild → those members are stale, so force
+        # a fresh scrape even if the saved setting said "reuse already-scraped".
+        if massMention and not scrapeMembers and guildId != chosen.get("guildId"):
+            console.w_print(
+                "Saved settings are for a different server — scraping fresh members for massmention."
             )
-        ]
-    if not contents:
-        console.f_print("No content provided.")
-        input("Press enter to return to menu")
-        return
-
-    # --- mass mention (mirrors the normal Server Spammer) --------------------
-    massMention = (
-        input(
-            f"{Fore.GREEN}{Style.BRIGHT}Do you want to use massmention? (y/n){Style.RESET_ALL}"
-        ).lower()
-        == "y"
-    )
-    massMentionSize = None
-    if massMention:
-        if (
-            input(
-                f"{Fore.GREEN}{Style.BRIGHT}Do you want a random massmention size? (y/n) {Style.RESET_ALL}"
-            ).lower()
-            == "y"
-        ):
-            minSize = int(
-                input(
-                    f"{Fore.GREEN}{Style.BRIGHT}Enter the minimum amount of people to mention: {Style.RESET_ALL}"
-                )
-            )
-            maxSize = int(
-                input(
-                    f"{Fore.GREEN}{Style.BRIGHT}Enter the maximum amount of people to mention: {Style.RESET_ALL}"
-                )
-            )
-            massMentionSize = (minSize, maxSize)
-        else:
-            massMentionSize = int(
-                input(
-                    f"{Fore.GREEN}{Style.BRIGHT}Enter the ammount of people you want to mention in one message: {Style.RESET_ALL}"
-                )
-            )
-        if (
-            input(
-                f"{Fore.GREEN}{Style.BRIGHT}Do you want to use already scrapped members for massmention? (y/n) {Style.RESET_ALL}"
-            ).lower()
-            != "y"
-        ):
-            # scrape from any channel we can already see/write in
+            scrapeMembers = True
+        if massMention and scrapeMembers:
             scrapeChannel = random.choice(raiders[0]["channels"])
             await scrapeMassMention(
                 raiders[0]["token"], guildId, scrapeChannel, forceProxy=True
+            )
+    else:
+        # --- ask the questions (and remember the answers for saving) ---------
+        # message content: single or many (comma separated)
+        multiple = (
+            input(
+                f"[>] {Fore.GREEN}{Style.BRIGHT}Do you want to use multiple message contents? (y/n) {Style.RESET_ALL}"
+            ).lower()
+            == "y"
+        )
+        if multiple:
+            raw = input(
+                f"[>] {Fore.GREEN}{Style.BRIGHT}Enter your contents separated by commas (i.e multitool is great, httpz is love, i hate you, etc...): {Style.RESET_ALL}"
+            )
+            contents = [c.strip() for c in raw.split(",") if c.strip()]
+        else:
+            contents = [
+                input(
+                    f"[>] {Fore.GREEN}{Style.BRIGHT}Enter your message content: {Style.RESET_ALL}"
+                )
+            ]
+        if not contents:
+            console.f_print("No content provided.")
+            input("Press enter to return to menu")
+            return
+
+        # mass mention (mirrors the normal Server Spammer)
+        massMention = (
+            input(
+                f"{Fore.GREEN}{Style.BRIGHT}Do you want to use massmention? (y/n){Style.RESET_ALL}"
+            ).lower()
+            == "y"
+        )
+        massMentionSize = None
+        scrapeMembers = False
+        if massMention:
+            if (
+                input(
+                    f"{Fore.GREEN}{Style.BRIGHT}Do you want a random massmention size? (y/n) {Style.RESET_ALL}"
+                ).lower()
+                == "y"
+            ):
+                minSize = int(
+                    input(
+                        f"{Fore.GREEN}{Style.BRIGHT}Enter the minimum amount of people to mention: {Style.RESET_ALL}"
+                    )
+                )
+                maxSize = int(
+                    input(
+                        f"{Fore.GREEN}{Style.BRIGHT}Enter the maximum amount of people to mention: {Style.RESET_ALL}"
+                    )
+                )
+                massMentionSize = [minSize, maxSize]
+            else:
+                massMentionSize = int(
+                    input(
+                        f"{Fore.GREEN}{Style.BRIGHT}Enter the ammount of people you want to mention in one message: {Style.RESET_ALL}"
+                    )
+                )
+            # scrape fresh members unless the user wants to reuse already-scraped ones
+            scrapeMembers = (
+                input(
+                    f"{Fore.GREEN}{Style.BRIGHT}Do you want to use already scrapped members for massmention? (y/n) {Style.RESET_ALL}"
+                ).lower()
+                != "y"
+            )
+            if scrapeMembers:
+                # scrape from any channel we can already see/write in
+                scrapeChannel = random.choice(raiders[0]["channels"])
+                await scrapeMassMention(
+                    raiders[0]["token"], guildId, scrapeChannel, forceProxy=True
+                )
+
+        # persist everything we just asked, keyed by this guild
+        if raidCfg.get("save_raid_settings"):
+            saveRaidSettings(
+                guildId,
+                guildName,
+                {
+                    "contents": contents,
+                    "massMention": massMention,
+                    "massMentionSize": massMentionSize,
+                    "scrapeMembers": scrapeMembers,
+                },
             )
 
     await runTasksUntilEnter(
@@ -306,6 +469,7 @@ def showMenu():
     print(f"{Style.BRIGHT}{Fore.BLUE}5: Profile Changer {Style.RESET_ALL}")
     print(f"{Style.BRIGHT}{Fore.BLUE}6: Raiding Menu {Style.RESET_ALL}")
     print(f"{Style.BRIGHT}{Fore.BLUE}7: Adder Menu {Style.RESET_ALL}")
+    print(f"{Style.BRIGHT}{Fore.BLUE}8: Username Checker {Style.RESET_ALL}")
     print(f"{Style.BRIGHT}{Fore.RED}0: Exit {Style.RESET_ALL}")
 
 
@@ -1258,6 +1422,93 @@ async def adderMenu():
     )
 
 
+async def usernameChecker():
+    """Username Checker: bulk-check random usernames of a given length for
+    availability through one rotating proxy, at high concurrency."""
+    console.s_print("Username Checker...")
+    try:
+        length = int(
+            input(
+                f"[>] {Fore.GREEN}{Style.BRIGHT}Enter the username length: {Style.RESET_ALL}"
+            ).strip()
+        )
+    except ValueError:
+        console.f_print("Length must be a number.")
+        input("Press enter to return to menu")
+        return
+
+    # digit mode: 'l' letters only, 'r'/blank random mix, or a number N for exactly N digits
+    digitRaw = (
+        input(
+            f"[>] {Fore.GREEN}{Style.BRIGHT}Digits — 'l' letters only, 'r' random mix, or a number N for exactly N digits (blank = random): {Style.RESET_ALL}"
+        )
+        .strip()
+        .lower()
+    )
+    if digitRaw in ("", "r"):
+        digits = None
+    elif digitRaw == "l":
+        digits = 0
+    else:
+        try:
+            digits = int(digitRaw)
+        except ValueError:
+            console.f_print("Invalid digit option, defaulting to random mix.")
+            digits = None
+        else:
+            if digits < 0 or digits > length:
+                console.f_print(
+                    f"Digit count must be between 0 and the username length ({length})."
+                )
+                input("Press enter to return to menu")
+                return
+
+    # tell the user how big the space is before they pick how many to check
+    possible = count_possible_usernames(length, digits)
+    if possible == 0:
+        console.f_print("These settings can't produce any usernames.")
+        input("Press enter to return to menu")
+        return
+    console.s_print(f"{possible:,} possible usernames with these settings.")
+
+    try:
+        howMany = int(
+            input(
+                f"[>] {Fore.GREEN}{Style.BRIGHT}How many usernames do you want to check? {Style.RESET_ALL}"
+            ).strip()
+        )
+    except ValueError:
+        console.f_print("Amount must be a number.")
+        input("Press enter to return to menu")
+        return
+    if howMany > possible:
+        console.w_print(f"Only {possible:,} usernames exist — will check all of them.")
+
+    proxyRaw = input(
+        f"[>] {Fore.GREEN}{Style.BRIGHT}Enter your rotating proxy (username:pass@hostname:port): {Style.RESET_ALL}"
+    ).strip()
+    if not proxyRaw:
+        console.f_print("A rotating proxy is required for this feature.")
+        input("Press enter to return to menu")
+        return
+    # strip a protocol if the user pasted one, then assume http
+    proxyRaw = proxyRaw.split("://", 1)[-1]
+    proxy = f"http://{proxyRaw}"
+
+    # threads multiply the concurrency ceiling (each thread ~450 concurrent). Blank
+    # = 3. More threads = more req/s, until your proxy or the endpoint pushes back.
+    threadsRaw = input(
+        f"[>] {Fore.GREEN}{Style.BRIGHT}How many threads? (blank = 3): {Style.RESET_ALL}"
+    ).strip()
+    try:
+        threads = int(threadsRaw) if threadsRaw else 3
+    except ValueError:
+        threads = 3
+
+    await UsernameChecker(proxy, length, howMany, threads=threads, digits=digits).run()
+    input("Press enter to return to menu")
+
+
 async def menu():
     """Top-level menu: route to a category submenu, or run the joiner directly."""
     while True:
@@ -1283,6 +1534,8 @@ async def menu():
             await raidingMenu()
         elif choice == "7":
             await adderMenu()
+        elif choice == "8":
+            await usernameChecker()
         elif choice == "0":
             exit()
         else:
@@ -1291,7 +1544,8 @@ async def menu():
 
 if __name__ == "__main__":
     clearConsole()
-    print(Fore.BLUE + Style.BRIGHT + """
+    print(
+        """
 ██████╗ ██╗███████╗ ██████╗ ██████╗ ██████╗ ██████╗     ███╗   ███╗██╗   ██╗██╗     ████████╗██╗████████╗ ██████╗  ██████╗ ██╗     
 ██╔══██╗██║██╔════╝██╔════╝██╔═══██╗██╔══██╗██╔══██╗    ████╗ ████║██║   ██║██║     ╚══██╔══╝██║╚══██╔══╝██╔═══██╗██╔═══██╗██║     
 ██║  ██║██║███████╗██║     ██║   ██║██████╔╝██║  ██║    ██╔████╔██║██║   ██║██║        ██║   ██║   ██║   ██║   ██║██║   ██║██║     
@@ -1299,7 +1553,15 @@ if __name__ == "__main__":
 ██████╔╝██║███████║╚██████╗╚██████╔╝██║  ██║██████╔╝    ██║ ╚═╝ ██║╚██████╔╝███████╗   ██║   ██║   ██║   ╚██████╔╝╚██████╔╝███████╗
 ╚═════╝ ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═════╝     ╚═╝     ╚═╝ ╚═════╝ ╚══════╝   ╚═╝   ╚═╝   ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝
                                                                                                                         P Y T H O N
-""" + Style.RESET_ALL)
+""".replace("█", f"{Style.BRIGHT}{Fore.MAGENTA}█{Style.RESET_ALL}")
+        .replace("╚", f"{Style.BRIGHT}{Fore.RED}╚{Style.RESET_ALL}")
+        .replace("╝", f"{Style.BRIGHT}{Fore.RED}╝{Style.RESET_ALL}")
+        .replace("║", f"{Style.BRIGHT}{Fore.RED}║{Style.RESET_ALL}")
+        .replace("╗", f"{Style.BRIGHT}{Fore.RED}╗{Style.RESET_ALL}")
+        .replace("═", f"{Style.BRIGHT}{Fore.RED}═{Style.RESET_ALL}")
+        .replace("═", f"{Style.BRIGHT}{Fore.RED}═{Style.RESET_ALL}")
+        .replace("╔", f"{Style.BRIGHT}{Fore.RED}╔{Style.RESET_ALL}")
+    )
     print(f"{Style.BRIGHT}By Shahzain\n\n")
     if len(open("input/tokens.txt").read().splitlines()) == 0:
         console.f_print("Input some tokens before restarting...")

@@ -26,7 +26,6 @@ import random
 import string
 import time
 import asyncio
-import json as jsonLib
 from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 
@@ -54,22 +53,23 @@ class MultiTool:
         self.client = AsyncClient(
             cookies={"locale": self._anti_tracking.lang},
             headers={
-                "Host": "discord.com",
                 "User-Agent": self._anti_tracking.ua,
                 "Accept": "*/*",
                 "Accept-Language": f"{self._anti_tracking.lang},en;q=0.9",
                 "Accept-Encoding": "gzip, deflate, br, zstd",
+                "Sec-CH-UA": self._anti_tracking.sec_ch_ua,
+                "Sec-CH-UA-Mobile": "?0",
+                "Sec-CH-UA-Platform": '"Windows"',
                 "Sec-Fetch-Dest": "empty",
                 "Sec-Fetch-Mode": "cors",
                 "Sec-Fetch-Site": "same-origin",
-                "Priority": "u=0",
-                "TE": "trailers",
+                "Priority": "u=1, i",
             },
             timeout=self._utility.config["requestTimeout"],
             proxy=self._utility.getProxy(forceProxies=forceProxy),
             ja3=self._anti_tracking.ja3,
             h2_fingerprint=self._anti_tracking.akamai,
-            browser="firefox",
+            browser="chrome",
         )
         self.token = token
 
@@ -91,39 +91,6 @@ class MultiTool:
             else self.__generate_installation_id()
         )
         self._captcha = Captcha()
-
-    def _build_super_properties(self) -> str:
-        """Builds the base64-encoded X-Super-Properties header — the client
-        fingerprint Discord validates on every request.
-
-        Field order and value types mirror a real Firefox client exactly (e.g.
-        client_build_number must be an int, not a quoted string), since any
-        deviation is a detection signal.
-        """
-        properties = {
-            "os": "Windows",
-            "browser": "Firefox",
-            "device": "",
-            "system_locale": "en-US",
-            "has_client_mods": False,
-            "browser_user_agent": USER_AGENT,
-            "browser_version": "151.0",
-            "os_version": "10",
-            "referrer": "",
-            "referring_domain": "",
-            "referrer_current": "https://discord.com/",
-            "referring_domain_current": "discord.com",
-            "release_channel": "stable",
-            "client_build_number": int(BUILD_NUM),
-            "client_event_source": None,
-            "client_launch_id": self._launch_id,
-            "launch_signature": self._launch_signature,
-            "client_heartbeat_session_id": self._heartbeat_session_id,
-            "client_app_state": "focused",
-        }
-        return encoder(
-            jsonLib.dumps(properties, separators=(",", ":")).encode()
-        ).decode()
 
     def __generate_installation_id(self) -> str:
         """Builds an X-Installation-ID in Discord's format: a snowflake, a dot,
@@ -167,6 +134,9 @@ class MultiTool:
             captcha_key, _data = await self._captcha.getCaptchaPrivate(
                 data, self._utility.proxy
             )
+            if captcha_key == None:
+                console.f_print(f"Captcha is None")
+                return None
             end_time = time.time()
             elapsed = round(end_time - start_time)
             console.s_print(f"Captcha: {captcha_key[:32]} solved in {elapsed}s")
@@ -191,6 +161,8 @@ class MultiTool:
             else:
                 console.f_print(f"{self.token} failed to join discord.gg/{rawInvite}")
                 return False, req
+        except Exception as e:
+            return False, req
         finally:
             await asyncio.to_thread(socket.close_session)
 
@@ -471,10 +443,10 @@ class MultiTool:
         req = await self.__send_message(payload, channelId)
         if req.status_code == 200:
             console.s_print(f"{self.token} successfully sent message in {channelId}")
-            return True
+            return req
         else:
             console.f_print(f"{self.token} failed to send message in {channelId}")
-            return False
+            return req
 
     async def checkToken(self):
         req = await self.client.get(

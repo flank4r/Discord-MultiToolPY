@@ -107,29 +107,36 @@ class MPrint:
 
 console = MPrint()
 
+# Discord desktop (Electron / Chromium 138) User-Agent, matching the captured
+# build that AntiTracking impersonates. Used where a single fixed UA is needed
+# (captcha solver + scrapper gateway), so those layers read as the same client.
 USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "discord/1.0.9243 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36"
 )
 
 BUILD_NUM = Utility().getBuildNum()
 
 
 def gatewayProperties() -> dict:
-    """Classic gateway IDENTIFY `properties`, kept in lockstep with the HTTP
-    super-properties identity (Windows / Firefox 151) so the two layers agree."""
+    """Gateway IDENTIFY `properties`, kept in lockstep with the HTTP
+    super-properties identity (Windows / Discord desktop Electron) so the two
+    layers agree - a Firefox gateway under an Electron HTTP client would be an
+    obvious contradiction."""
     return {
         "os": "Windows",
-        "browser": "Firefox",
-        "device": "",
-        "system_locale": "en-US",
-        "browser_user_agent": USER_AGENT,
-        "browser_version": "151.0",
-        "os_version": "10",
-        "referrer": "",
-        "referring_domain": "",
-        "referrer_current": "",
-        "referring_domain_current": "",
+        "browser": "Discord Client",
         "release_channel": "stable",
+        "client_version": "1.0.9243",
+        "os_version": "10.0.26200",
+        "os_arch": "x64",
+        "app_arch": "x64",
+        "system_locale": "en-US",
+        "has_client_mods": False,
+        "browser_user_agent": USER_AGENT,
+        "browser_version": "37.6.0",
+        "os_sdk_version": "26200",
         "client_build_number": int(BUILD_NUM),
+        "native_build_number": random.randint(84800, 84934),
         "client_event_source": None,
     }

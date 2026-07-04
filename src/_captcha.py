@@ -33,6 +33,8 @@ class Captcha:
         self, captcha_data: dict, proxy: typing.Union[str, NoneType]
     ) -> str:
         try:
+            if "http://" in proxy:
+                proxy = proxy.split("http://")[1].replace("\n", "")
             resp = await self._client.post(
                 f"http://localhost:3002/register-captcha",
                 json={

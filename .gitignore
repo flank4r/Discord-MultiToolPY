@@ -7,3 +7,5 @@ __pycache__
 #  edits are hidden via `git update-index --skip-worktree`. See README/notes.)
 input/
 scraped/
+src/_username_sniper.py
+msgs.txt

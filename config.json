@@ -1,8 +1,13 @@
 {
     "proxy": {
         "protocol": "http",
-        "proxyless": true,
-        "turn_off_proxyless_on_raid": false
+        "proxyless": false,
+        "turn_off_proxyless_on_raid": true
+    },
+    "raid": {
+        "save_raid_settings": true,
+        "use_saved_settings": true,
+        "settings": []
     },
     "captcha": {
         "api": "flanker.wtf",
@@ -10,10 +15,10 @@
     },
     "joiner": {
         "useDelays": true,
-        "delay": 5,
+        "delay": 1,
         "bypassMembershipScreening": true,
         "bypassOnboarding": true,
-        "bypassButtonAndEmojiVerification": true,
+        "bypassButtonAndEmojiVerification": false,
         "bypassDoubleCounter": false,
         "scrapperApiKey": "YOUR SCRAPPEY KEY"
     },
